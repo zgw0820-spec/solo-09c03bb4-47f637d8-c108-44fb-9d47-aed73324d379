@@ -2,9 +2,9 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>现场录音分段点播</title>
+<title>现场录音分段点播 · 重录轮次</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 860px; color: #222; }
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; color: #222; }
   h1 { font-size: 1.3rem; }
   fieldset { border: 1px solid #ccc; border-radius: 8px; margin-bottom: 1rem; }
   legend { font-weight: 600; padding: 0 .4em; }
@@ -12,20 +12,23 @@
   input[type=text], input[type=number] { width: 8em; padding: .2em .4em; }
   button { padding: .3em 1em; cursor: pointer; }
   audio { width: 100%; margin-top: .6rem; }
-  #mixinfo { margin-top: .5rem; font-family: ui-monospace, monospace; white-space: pre-wrap; }
+  #mixinfo, #rrinfo { margin-top: .5rem; font-family: ui-monospace, monospace; white-space: pre-wrap; }
   .missing { color: #b00020; font-weight: 700; }
+  .ok2 { color: #1b6b1b; font-weight: 700; }
   table { border-collapse: collapse; margin-top: .5rem; }
   th, td { border: 1px solid #ddd; padding: 2px 8px; text-align: center; font-size: .85rem; }
   td.ok { background: #d7f5d7; }
   td.no { background: #fbe4e4; color: #b00020; }
   .hint { color: #666; font-size: .85rem; }
+  .rbtn { padding: 1px 8px; font-size: .8rem; }
+  .rbtn:disabled { color: #999; cursor: not-allowed; }
 </style>
 </head>
 <body>
-<h1>现场录音 · 分段接收与双声道点播</h1>
+<h1>现场录音 · 分段接收、重录轮次与双声道点播</h1>
 
 <fieldset>
-  <legend>点播</legend>
+  <legend>点播（两轨齐备才换音；同一段的两轨必来自同一版）</legend>
   <label>会话 <input type="text" id="session" value="default"></label>
   <label>起始段 <input type="number" id="start" value="1" min="1"></label>
   <button id="play">合成并播放</button>
@@ -34,7 +37,19 @@
 </fieldset>
 
 <fieldset>
-  <legend>接收状态（每 2 秒刷新）</legend>
+  <legend>发起重录（仅基线两轨已收齐的段可开新轮；可在未收齐时另开一轮）</legend>
+  <label>段号 <input type="number" id="rrseq" value="1" min="1"></label>
+  <button id="rropen">对该段发起重录（开新轮）</button>
+  <div id="rrinfo" class="hint"></div>
+</fieldset>
+
+<fieldset>
+  <legend>轮次看板（录音师看本轮编号与还缺哪一轨，每 2 秒刷新）</legend>
+  <div id="rounds"></div>
+</fieldset>
+
+<fieldset>
+  <legend>基线（第 1 轮）接收状态</legend>
   <div id="spec" class="hint"></div>
   <div id="grid"></div>
   <div id="summary" class="hint"></div>
@@ -42,9 +57,10 @@
 
 <script>
 const $ = id => document.getElementById(id);
+const sess = () => encodeURIComponent($("session").value.trim() || "default");
 
 $("play").onclick = async () => {
-  const s = encodeURIComponent($("session").value.trim() || "default");
+  const s = sess();
   const start = Math.max(1, parseInt($("start").value || "1", 10));
   const info = $("mixinfo");
   info.textContent = "合成中…";
@@ -54,8 +70,8 @@ $("play").onclick = async () => {
     const miss = resp.headers.get("X-Mix-Next-Missing-Channels");
     if (resp.status === 404) {
       const body = await resp.json();
-      info.innerHTML = `从第 ${start} 段起暂无连续齐备的片段。\n` +
-        `下一段（第 ${next} 段）缺少声道：<span class="missing">${miss}</span>`;
+      info.innerHTML = `从第 ${start} 段起暂无可播片段。\n` +
+        `下一段（第 ${next} 段）当前轮缺少声道：<span class="missing">${miss || "L,R"}</span>`;
       return;
     }
     if (!resp.ok) { info.textContent = `错误 ${resp.status}`; return; }
@@ -63,17 +79,39 @@ $("play").onclick = async () => {
     $("player").src = URL.createObjectURL(blob);
     const a = resp.headers.get("X-Mix-Start-Segment");
     const b = resp.headers.get("X-Mix-End-Segment");
+    const rounds = resp.headers.get("X-Mix-Segment-Rounds");
     info.innerHTML =
       `已合成第 ${a}–${b} 段（共 ${resp.headers.get("X-Mix-Segment-Count")} 段）为双声道 WAV。\n` +
-      `下一段（第 ${next} 段）缺少声道：<span class="missing">${miss}</span>`;
+      `各段所用版本轮次：${rounds}\n` +
+      `下一段（第 ${next} 段）当前轮缺少声道：<span class="missing">${miss || "无"}</span>`;
     $("player").play();
   } catch (e) {
     info.textContent = "请求失败：" + e;
   }
 };
 
+$("rropen").onclick = async () => {
+  const s = sess();
+  const seq = Math.max(1, parseInt($("rrseq").value || "1", 10));
+  const info = $("rrinfo");
+  info.textContent = "提交中…";
+  try {
+    const resp = await fetch(`/sessions/${s}/rounds/${seq}`, {method: "POST"});
+    const body = await resp.json();
+    if (resp.ok) {
+      info.innerHTML = `第 ${seq} 段已开重录轮：<span class="ok2">本轮编号 R${body.round}</span>，` +
+        `两台录音机请各传一路（L、R），还缺：<span class="missing">${body.missing_tracks.join(",")}</span>`;
+    } else {
+      info.innerHTML = `<span class="missing">${resp.status} ${body.detail || "拒绝"}</span>`;
+    }
+  } catch (e) {
+    info.textContent = "请求失败：" + e;
+  }
+  refresh();
+};
+
 async function refresh() {
-  const s = encodeURIComponent($("session").value.trim() || "default");
+  const s = sess();
   try {
     const r = await fetch(`/sessions/${s}/status`);
     const st = await r.json();
@@ -95,9 +133,44 @@ async function refresh() {
     html += "</tr></table>";
     $("grid").innerHTML = html;
     $("summary").textContent =
-      `从第 1 段起连续齐备 ${st.complete_prefix_from_1} 段。`;
+      `基线从第 1 段起连续齐备 ${st.complete_prefix_from_1} 段。`;
+
+    const rr = await (await fetch(`/sessions/${s}/rounds`)).json();
+    if (!rr.segments.length) {
+      $("rounds").innerHTML = '<div class="hint">暂无任何片段。</div>';
+      return;
+    }
+    let rh = '<table><tr><th>段号</th><th>本轮编号</th><th>本轮已到</th>' +
+             '<th>还缺哪一轨</th><th>正在播出的版本</th><th>各轮状态</th><th></th></tr>';
+    for (const row of rr.segments) {
+      const cur = row.rounds[String(row.latest_round)];
+      const miss = row.missing_tracks.length
+        ? `<span class="missing">${row.missing_tracks.join(",")}</span>`
+        : '<span class="ok2">两轨齐备</span>';
+      const onAir = row.active_round
+        ? `第 ${row.active_round} 轮` + (row.active_round === 1 ? "（基线）" : "（新音）")
+        : '<span class="missing">暂无完整版（不播出）</span>';
+      const detail = Object.entries(row.rounds).map(([rid, v]) => {
+        const t = v.tracks.join("") || "—";
+        return `R${rid}:${t}${v.complete ? "✓" : ""}`;
+      }).join("　");
+      const canOpen = row.baseline_complete;
+      rh += `<tr><td>${row.seq}</td><td><b>R${row.latest_round}</b></td>` +
+            `<td>${cur.tracks.join(",") || "—"}</td><td>${miss}</td>` +
+            `<td>${onAir}</td><td style="text-align:left">${detail}</td>` +
+            `<td><button class="rbtn" ${canOpen ? "" : "disabled"} ` +
+            `onclick="openRound(${row.seq})">开新轮</button></td></tr>`;
+    }
+    rh += "</table>";
+    $("rounds").innerHTML = rh;
   } catch (e) { /* 服务重启中，下个周期再试 */ }
 }
+
+async function openRound(seq) {
+  $("rrseq").value = seq;
+  $("rropen").onclick();
+}
+
 refresh();
 setInterval(refresh, 2000);
 </script>
